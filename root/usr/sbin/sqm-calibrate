@@ -163,7 +163,7 @@ measure() {
 }
 
 measure_upload() {
-    local result
+    local result watchdog
     : > "$tmp/lifted"
     (
         trap '' HUP
@@ -172,8 +172,13 @@ measure_upload() {
             restore_up && logger -t sqm-calibrate 'Watchdog restored WAN CAKE limit'
         fi
     ) </dev/null >/dev/null 2>&1 9>&- &
-    shape "$wan" "$wan_handle" 1000000 || return 1
+    watchdog=$!
+    shape "$wan" "$wan_handle" 1000000 || { kill "$watchdog" 2>/dev/null; return 1; }
     result=$(measure up tx)
+    # The watchdog must not outlive its own round: a stale one finds the lifted
+    # marker of the next round and restores the limit in the middle of its upload.
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
     restore_up || return 1
     [ -n "$result" ] && printf '%s\n' "$result"
 }
@@ -189,6 +194,14 @@ recommend() {
 }
 
 say "Starting three WAN measurement rounds ($mode)"
+# The first transfer on a cold link measures the ramp-up, not the line: cold
+# TCP congestion windows, qdisc and CPU make it systematically slow, so one
+# round runs first to warm the path up and its result is thrown away.
+say "Warm-up round (result discarded)"
+measure down rx >/dev/null
+idle
+measure_upload >/dev/null
+idle || skip 'WAN is busy after the warm-up'
 down_rates=
 up_rates=
 for round in 1 2 3; do
