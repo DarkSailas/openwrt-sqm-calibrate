@@ -1,0 +1,228 @@
+#!/bin/sh
+
+set -u
+mode=${1:-check}
+case "$mode" in
+    boot|check) ;;
+    *) exit 2 ;;
+esac
+
+say() {
+    logger -t sqm-calibrate "$*"
+    printf '%s\n' "$*"
+}
+
+skip() {
+    say "Kept existing SQM rates: $*"
+    exit 1
+}
+
+wan=wan
+lan=br-lan
+host=speed.cloudflare.com
+size=20000000
+streams=4
+payload=$((size * streams))
+
+exec 9>/tmp/sqm-calibrate.lock
+flock -n 9 || skip 'calibration already running'
+
+if [ "$mode" = boot ]; then
+    [ ! -e /tmp/sqm-calibrate.boot ] || exit 0
+    touch /tmp/sqm-calibrate.boot || exit 1
+    sleep 90
+fi
+
+tmp=$(mktemp -d /tmp/sqm-calibrate.XXXXXX) || exit 1
+wan_handle=
+lan_handle=
+old_up=
+old_down=
+pending=
+
+cake() {
+    tc -j qdisc show dev "$1" | jsonfilter -e "@[@.kind='cake' && @.root=true].$2"
+}
+
+rate() {
+    local bytes
+    bytes=$(cake "$1" options.bandwidth)
+    [ -n "$bytes" ] && printf '%s\n' "$((bytes / 125))"
+}
+
+shape() {
+    local dev=$1 handle=$2 speed=$3
+    [ "$(cake "$dev" handle)" = "$handle" ] &&
+        tc qdisc change dev "$dev" root handle "$handle" cake bandwidth "${speed}kbit" &&
+        [ "$(rate "$dev")" = "$speed" ]
+}
+
+restore_up() {
+    if [ -e "$tmp/lifted" ]; then
+        if [ "$(cake "$wan" handle)" = "$wan_handle" ]; then
+            shape "$wan" "$wan_handle" "$old_up" || return 1
+        fi
+        rm -f "$tmp/lifted"
+    fi
+}
+
+cleanup() {
+    restore_up || return
+    if [ -e "$tmp/applying" ] && [ -n "$pending" ] && [ -e "$pending" ]; then
+        shape "$wan" "$wan_handle" "$old_up"
+        shape "$lan" "$lan_handle" "$old_down"
+    fi
+    [ -z "$pending" ] || rm -f "$pending"
+    rm -f "$tmp/body" "$tmp/lifted" "$tmp/applying" "$tmp/results" "$tmp/config/sqm" "$tmp/changes/sqm"
+    [ ! -d "$tmp/config" ] || rmdir "$tmp/config" "$tmp/changes"
+    rmdir "$tmp"
+}
+
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+idle() {
+    local rx tx
+    read -r rx < /sys/class/net/wan/statistics/rx_bytes || return 1
+    read -r tx < /sys/class/net/wan/statistics/tx_bytes || return 1
+    sleep 5
+    [ "$(( $(cat /sys/class/net/wan/statistics/rx_bytes) - rx ))" -lt 1000000 ] &&
+        [ "$(( $(cat /sys/class/net/wan/statistics/tx_bytes) - tx ))" -lt 1000000 ]
+}
+
+ready() {
+    [ "$(ubus call network.interface.wan status | jsonfilter -e '@.up' -e '@.l3_device')" = "$(printf 'true\n%s' "$wan")" ] &&
+        [ -n "$(cake "$wan" handle)" ] && [ -n "$(cake "$lan" handle)" ]
+}
+
+tries=1
+[ "$mode" = boot ] && tries=18
+until ready && idle; do
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || skip 'WAN or CAKE unavailable, or WAN is busy'
+    sleep 10
+done
+
+for section in wan lan; do
+    [ "$(uci -q get sqm.$section.enabled)" = 1 ] &&
+        [ "$(uci -q get sqm.$section.download)" = 0 ] &&
+        [ "$(uci -q get sqm.$section.qdisc)" = cake ] || skip 'unexpected SQM layout'
+done
+[ "$(uci -q get sqm.wan.interface)" = "$wan" ] &&
+    [ "$(uci -q get sqm.lan.interface)" = "$lan" ] || skip 'unexpected SQM interfaces'
+wan_handle=$(cake "$wan" handle)
+lan_handle=$(cake "$lan" handle)
+old_up=$(uci -q get sqm.wan.upload)
+old_down=$(uci -q get sqm.lan.upload)
+[ -n "$old_up" ] && [ -n "$old_down" ] &&
+    [ "$(rate "$wan")" = "$old_up" ] && [ "$(rate "$lan")" = "$old_down" ] ||
+    skip 'live rates differ from saved settings'
+[ -z "$(uci -q changes sqm)" ] || skip 'there are pending SQM edits'
+config_sum=$(sha256sum /etc/config/sqm) || skip 'cannot read current SQM settings'
+dd if=/dev/zero of="$tmp/body" bs=1000000 count=20 2>/dev/null || skip 'cannot prepare upload'
+
+transfer() {
+    local direction=$1 i pid failed=0 pids= url
+    : > "$tmp/results"
+    for i in $(seq "$streams"); do
+        if [ "$direction" = down ]; then
+            url="https://$host/__down?bytes=$size"
+            set --
+        else
+            url="https://$host/__up"
+            set -- -X POST -T "$tmp/body"
+        fi
+        curl -4 --noproxy '*' --interface "$wan" --http1.1 --connect-timeout 4 --max-time 25 \
+            -fsS -o /dev/null -w '%{http_code} %{size_download} %{size_upload} %{time_total}\n' \
+            "$@" "$url" >> "$tmp/results" 9>&- &
+        pids="$pids $!"
+    done
+    for pid in $pids; do
+        wait "$pid" || failed=1
+    done
+    [ "$failed" = 0 ]
+}
+
+measure() {
+    local direction=$1 stat=$2 start end result
+    start=$(cat "/sys/class/net/$wan/statistics/${stat}_bytes") || return 1
+    transfer "$direction" || return 1
+    end=$(cat "/sys/class/net/$wan/statistics/${stat}_bytes") || return 1
+    [ "$((end - start))" -ge "$payload" ] &&
+        [ "$((end - start))" -le "$((payload * 115 / 100))" ] || return 1
+    result=$(awk -v d="$direction" -v size="$size" -v streams="$streams" '
+        $1 == 200 && (d == "down" ? $2 : $3) == size && $4 > 0 {
+            done++
+            if ($4 > longest) longest = $4
+        }
+        END {
+            if (done == streams && longest >= 2)
+                printf "%d\n", (streams * size * 8) / (1000 * longest)
+        }' "$tmp/results")
+    [ -n "$result" ] && printf '%s\n' "$result"
+}
+
+measure_upload() {
+    local result
+    : > "$tmp/lifted"
+    (
+        trap '' HUP
+        sleep 35
+        if [ -e "$tmp/lifted" ]; then
+            restore_up && logger -t sqm-calibrate 'Watchdog restored WAN CAKE limit'
+        fi
+    ) </dev/null >/dev/null 2>&1 9>&- &
+    shape "$wan" "$wan_handle" 1000000 || return 1
+    result=$(measure up tx)
+    restore_up || return 1
+    [ -n "$result" ] && printf '%s\n' "$result"
+}
+
+recommend() {
+    local low=$1 high=$1 sample
+    for sample; do
+        [ "$sample" -ge "$low" ] || low=$sample
+        [ "$sample" -le "$high" ] || high=$sample
+    done
+    [ "$((high * 100))" -le "$((low * 112))" ] || return 1
+    printf '%s\n' "$((low * 90 / 1000 * 10))"
+}
+
+say "Starting three WAN measurement rounds ($mode)"
+down_rates=
+up_rates=
+for round in 1 2 3; do
+    [ "$round" = 1 ] || idle || skip 'WAN became busy'
+    down=$(measure down rx) || skip "download measurement $round failed or had competing traffic"
+    idle || skip 'WAN became busy'
+    up=$(measure_upload) || skip "upload measurement $round failed or had competing traffic"
+    down_rates="${down_rates:+$down_rates }$down"
+    up_rates="${up_rates:+$up_rates }$up"
+    say "Round $round kbit/s: down $down, up $up"
+done
+
+# Split the lists of validated integer rates into arguments.
+new_down=$(recommend $down_rates) || skip 'download measurements differ by over 12%'
+new_up=$(recommend $up_rates) || skip 'upload measurements differ by over 12%'
+say "Proposed kbit/s: down $new_down, up $new_up"
+[ "$mode" = boot ] || exit 0
+[ "$new_down" != "$old_down" ] || [ "$new_up" != "$old_up" ] || exit 0
+
+[ "$(sha256sum /etc/config/sqm)" = "$config_sum" ] &&
+    [ -z "$(uci -q changes sqm)" ] || skip 'SQM settings changed during calibration'
+mkdir "$tmp/config" "$tmp/changes" || skip 'cannot create staging directories'
+cp -p /etc/config/sqm "$tmp/config/sqm" || skip 'cannot stage settings'
+uci -c "$tmp/config" -P "$tmp/changes" set "sqm.wan.upload=$new_up" &&
+    uci -c "$tmp/config" -P "$tmp/changes" set "sqm.lan.upload=$new_down" &&
+    uci -c "$tmp/config" -P "$tmp/changes" commit sqm || skip 'cannot stage new limits'
+pending=$(mktemp /etc/config/.sqm-calibrate.XXXXXX) || skip 'cannot prepare config update'
+cp -p "$tmp/config/sqm" "$pending" || skip 'cannot prepare config update'
+
+: > "$tmp/applying"
+shape "$lan" "$lan_handle" "$new_down" && shape "$wan" "$wan_handle" "$new_up" ||
+    skip 'unable to apply both CAKE limits'
+[ "$(sha256sum /etc/config/sqm)" = "$config_sum" ] &&
+    [ -z "$(uci -q changes sqm)" ] &&
+    mv -f "$pending" /etc/config/sqm || skip 'unable to save new limits'
+rm -f "$tmp/applying"
+say "Applied kbit/s: down $new_down, up $new_up"
